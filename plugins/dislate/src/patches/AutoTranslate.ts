@@ -4,8 +4,6 @@ import { logger } from "@vendetta"
 import { settings } from ".."
 import { DeepL, GTranslate } from "../api"
 
-// Tracks messages currently being translated and their original content.
-// This prevents duplicate requests when Discord emits repeated create events.
 const inFlight = new Set<string>()
 const translated = new Map<string, string>()
 
@@ -21,8 +19,9 @@ const getCurrentUserId = () => {
     }
 }
 
-const translateText = async (text: string) => {
+const translateText = async (text: string): Promise<string> => {
     const target = settings.target_lang ?? "ru"
+
     switch (settings.translator) {
         case 0:
             return (await DeepL.translate(text, undefined, target)).text
@@ -32,35 +31,68 @@ const translateText = async (text: string) => {
     }
 }
 
+// Оформление перевода отдельным Discord Blockquote
+const formatTranslation = (text: string): string => {
+    const language = (
+        settings.target_lang ?? "ru"
+    ).toUpperCase()
+
+    const lines = text.trim().split("\n")
+
+    return [
+        `> **🌐 ПЕРЕВОД · ${language}**`,
+        ...lines.map(line => line.length ? `> ${line}` : ">")
+    ].join("\n")
+}
+
 const handleMessageCreate = async (event: any) => {
     if (!settings.auto_translate) return
 
     const message = event?.message ?? event
+
     const id = message?.id
     const channelId = message?.channel_id
     const content = message?.content
 
-    if (!id || !channelId || typeof content !== "string" || !content.trim()) return
+    if (
+        !id ||
+        !channelId ||
+        typeof content !== "string" ||
+        !content.trim()
+    ) return
+
     if (event?.otherPluginBypass || message?.otherPluginBypass) return
 
-    // Only incoming messages: never translate the current user's own messages.
     const currentUserId = getCurrentUserId()
-    if (currentUserId && message?.author?.id === currentUserId) return
+
+    // Не переводим собственные сообщения
+    if (currentUserId && message?.author?.id === currentUserId) {
+        return
+    }
 
     if (inFlight.has(id) || translated.has(id)) return
+
     inFlight.add(id)
 
     try {
-        // Preserve Discord mentions and custom emoji through translation.
+        // Защищаем упоминания и пользовательские эмодзи
         const tokenRegex = /<a?:\w+:\d+>|<@!?\d+>|<#\d+>|<@&\d+>/g
-        const tokens: string[] = []
-        const protectedText = content.replace(tokenRegex, (match: string) => {
-            const index = tokens.push(match) - 1
-            return ` [[${index}]] `
-        })
 
+        const tokens: string[] = []
+
+        const protectedText = content.replace(
+            tokenRegex,
+            (match: string) => {
+                const index = tokens.push(match) - 1
+                return ` [[${index}]] `
+            }
+        )
+
+        // Перевод
         const result = await translateText(protectedText)
+
         let translatedText = result
+
         tokens.forEach((token, index) => {
             translatedText = translatedText.replace(
                 new RegExp(`\\[\\[\\s*${index}\\s*\\]\\]`, "g"),
@@ -68,17 +100,28 @@ const handleMessageCreate = async (event: any) => {
             )
         })
 
-        const originalMessage = MessageStore?.getMessage?.(channelId, id)
-        // Do not overwrite a message that disappeared while the request was running.
+        const originalMessage = MessageStore?.getMessage?.(
+            channelId,
+            id
+        )
+
         if (!originalMessage) return
 
         const originalContent = originalMessage.content ?? content
+
+        // Формируем выделенный перевод
+        const formattedTranslation = formatTranslation(
+            translatedText
+        )
+
         translated.set(id, originalContent)
 
+        // Оригинал сверху, перевод снизу
         const finalContent = settings.immersive_enabled
-            ? `${originalContent}\n${translatedText.trim()} [${(settings.target_lang ?? "ru").toLowerCase()}]`
-            : `${translatedText.trim()} [${(settings.target_lang ?? "ru").toLowerCase()}]`
+            ? `${originalContent}\n\n${formattedTranslation}`
+            : formattedTranslation
 
+        // Обновление отображения сообщения
         FluxDispatcher.dispatch({
             type: "MESSAGE_UPDATE",
             message: {
@@ -90,18 +133,31 @@ const handleMessageCreate = async (event: any) => {
             log_edit: false,
             otherPluginBypass: true
         })
+
     } catch (error) {
-        logger.error("[Dislate Auto] Translation failed:", error)
+        logger.error(
+            "[Dislate Auto RU] Translation failed:",
+            error
+        )
     } finally {
         inFlight.delete(id)
     }
 }
 
 export default () => {
-    FluxDispatcher.subscribe("MESSAGE_CREATE", handleMessageCreate)
+    FluxDispatcher.subscribe(
+        "MESSAGE_CREATE",
+        handleMessageCreate
+    )
+
     return () => {
-        FluxDispatcher.unsubscribe("MESSAGE_CREATE", handleMessageCreate)
+        FluxDispatcher.unsubscribe(
+            "MESSAGE_CREATE",
+            handleMessageCreate
+        )
+
         inFlight.clear()
         translated.clear()
     }
 }
+
